@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from bmad_assist_lite.compiler import compile_workflow
+from bmad_assist_lite.compiler.output import hoist_shared_context
 from bmad_assist_lite.compiler.types import CompilerContext
 from bmad_assist_lite.core.config import Config, get_phase_timeout, resolve_phase_model
 from bmad_assist_lite.core.exceptions import CompilerError, ConfigError, ProviderExitCodeError
@@ -194,6 +195,26 @@ class BaseHandler(ABC):
             return None
         return f"<epic-knowledge>\n{brief}\n</epic-knowledge>"
 
+    def with_shared_context(
+        self, prompt: str, system_prompt: str | None, provider: Any
+    ) -> tuple[str, str | None]:
+        """Move a prompt's story-independent files into the cached system prompt.
+
+        Gated on ``speed.shared_context_cache`` and on the provider acting on a
+        system prompt: one that ignores it keeps the prompt whole, so the
+        documents are never dropped. The shared block goes first, because it is
+        the same for the whole epic, and any other system prompt (the
+        epic-knowledge brief, which changes story by story) follows it.
+        """
+        if not self.config.speed.shared_context_cache:
+            return prompt, system_prompt
+        if getattr(provider, "supports_system_prompt", False) is not True:
+            return prompt, system_prompt
+        lean, shared = hoist_shared_context(prompt)
+        if shared is None:
+            return prompt, system_prompt
+        return lean, f"{shared}\n\n{system_prompt}" if system_prompt else shared
+
     def _reviewer_stagger(self, system_prompt: str | None) -> float:
         """Seconds to delay each successive reviewer lane's start.
 
@@ -241,6 +262,8 @@ class BaseHandler(ABC):
 
         """
         provider = self.get_provider()
+        if resume is None:
+            prompt, system_prompt = self.with_shared_context(prompt, system_prompt, provider)
         model = self.get_model(model=model, attempt=attempt)
         timeout = get_phase_timeout(self.config, self.phase_name)
         if allowed_tools is _UNSET:

@@ -42,6 +42,39 @@ class DevStoryHandler(BaseHandler):
         """Return the phase name."""
         return "dev_story"
 
+    def get_provider(self) -> Any:
+        """The dedicated dev provider when configured, else the master.
+
+        ``providers.dev`` puts a different model on the build alone. Every phase
+        that judges or repairs the build (review, synthesis, the acceptance
+        audit, the fixers) keeps resolving the master, so a cheaper builder is
+        never its own judge. Absent, behaviour is byte-identical to before.
+        """
+        dev = self.config.providers.dev
+        if dev is not None:
+            from bmad_assist_lite.providers import get_provider
+
+            return get_provider(dev.provider)
+        return super().get_provider()
+
+    def get_model(self, *, model: str | None = None, attempt: int = 1) -> str | None:
+        """Resolve the dev seat's model when configured, else defer.
+
+        No attempt-based move back to the master: the seat's provider and effort
+        do not change on a retry, so the model must not either.
+        """
+        dev = self.config.providers.dev
+        if dev is not None:
+            return dev.model
+        return super().get_model(model=model, attempt=attempt)
+
+    def invoke_provider(self, prompt: str, **kwargs: Any) -> Any:
+        """Carry the dev seat's effort unless the call site sets one."""
+        dev = self.config.providers.dev
+        if dev is not None and dev.effort is not None and "effort" not in kwargs:
+            kwargs["effort"] = dev.effort
+        return super().invoke_provider(prompt, **kwargs)
+
     def build_context(self, state: State) -> dict[str, Any]:
         """Build template context for this phase."""
         return self._build_common_context(state)

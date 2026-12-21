@@ -122,7 +122,7 @@ class ValidateStoryHandler(BaseHandler):
             system_prompt = self.build_system_prompt(state)
 
             # Get multi-provider configs
-            multi_configs = self.config.providers.multi
+            multi_configs = self.config.providers.story_validators()
             if not multi_configs:
                 # Fallback to single master validation
                 return super().execute(state)
@@ -149,14 +149,17 @@ class ValidateStoryHandler(BaseHandler):
                 def _make_invoker(
                     p: Any, m: str, t: int, e: str | None
                 ) -> Any:
+                    lane_prompt, lane_system = self.with_shared_context(
+                        prompt, system_prompt, p
+                    )
                     return lambda: p.invoke(
-                        prompt,
+                        lane_prompt,
                         model=m,
                         timeout=t,
                         cwd=self.project_path,
                         allowed_tools=read_only_tools,
                         effort=e,
-                        system_prompt=system_prompt,
+                        system_prompt=lane_system,
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(

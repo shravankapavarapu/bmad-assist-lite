@@ -36,7 +36,14 @@ _SPEED_OFF: dict[str, Any] = {
 
 
 def _handler(project: Path, speed: dict[str, Any]) -> CodeReviewHandler:
-    config = load_config({"providers": BASE_PROVIDERS, "speed": {**_SPEED_OFF, **speed}})
+    config = load_config(
+        {
+            "providers": BASE_PROVIDERS,
+            "speed": {**_SPEED_OFF, **speed},
+            # Every prompt addendum off, so a test can pin the prompt whole.
+            "review": {"ignore_runner_owned_records": False},
+        }
+    )
     return CodeReviewHandler(config, project)
 
 
@@ -283,6 +290,7 @@ class TestFinalRoundNeverDelta:
                 "providers": BASE_PROVIDERS,
                 "speed": {**_SPEED_OFF, "delta_round2": True},
                 "loop": {"review_max_iterations": 1},
+                "review": {"ignore_runner_owned_records": False},
             }
         )
         handler = CodeReviewHandler(config, tmp_path)

@@ -109,6 +109,43 @@ def reviewer_findings_addendum() -> str:
 
 #: Markers the adjudication call wraps its decisions block in. Distinct from the
 #: findings markers so a response may legitimately carry both.
+_VERDICT_RECORD_RE = re.compile(r"(?:^|/)verdicts/story-[^/]+\.ya?ml$")
+
+
+def is_runner_owned_record(file: str) -> bool:
+    """Whether a finding's file is a record the runner itself writes.
+
+    The story's row in ``sprint-status.yaml`` and its review verdict file are
+    written by the runner when the story closes, after the review. During the
+    review they are always behind the story file, so a reviewer that reads
+    them reports a disagreement the runner is about to remove, and neither
+    the developer nor the fixer can act on it.
+    """
+    path = file.strip().replace("\\", "/")
+    if path.rsplit("/", 1)[-1] == "sprint-status.yaml":
+        return True
+    return bool(_VERDICT_RECORD_RE.search(path))
+
+
+def drop_runner_owned(findings: Sequence[Finding]) -> tuple[list[Finding], int]:
+    """Remove findings anchored to a runner-owned record; return them and the count."""
+    kept = [f for f in findings if not is_runner_owned_record(f.file)]
+    return kept, len(findings) - len(kept)
+
+
+def runner_owned_records_addendum() -> str:
+    """Tell a reviewer which records are the runner's, so it does not report them."""
+    return (
+        "<runner-owned-records>\n"
+        "The runner writes this story's row in sprint-status.yaml and its review "
+        "verdict file (verdicts/story-*.yaml) when the story closes, after this "
+        "review. Do not report what those two files hold, a disagreement between "
+        "the sprint-status row and the story file's Status, or their absence "
+        "from the story's File List.\n"
+        "</runner-owned-records>"
+    )
+
+
 ADJUDICATION_OPEN_MARKER = "<!-- BMAD-ADJUDICATION -->"
 ADJUDICATION_CLOSE_MARKER = "<!-- /BMAD-ADJUDICATION -->"
 
