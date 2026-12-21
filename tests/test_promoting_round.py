@@ -80,6 +80,8 @@ def _config(
                 "remove_stagger": False,
             },
             "ac_audit": ac_audit or {"enabled": False, "auto": False},
+            # Every prompt addendum off, so a test can pin the prompt whole.
+            "review": {"ignore_runner_owned_records": False},
         }
     )
 

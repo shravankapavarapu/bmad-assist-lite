@@ -10,7 +10,7 @@ import logging
 import os
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import yaml
 from pydantic import (
@@ -122,6 +122,11 @@ class CliPathsConfig(BaseModel):
 # parity — BMAD-METHOD v6.11 mandates that review subagents run at the same
 # model capability as the session that produced the work. Routing a cheaper
 # model into any of them silently degrades the judgement the loop depends on.
+#
+# `providers.dev` is not a route. It is a named seat for dev_story alone, and it
+# can hold a model cheaper than the master because every phase that judges or
+# repairs the build stays on the master: parity is kept in the direction that
+# matters, the judge at or above the builder.
 ROUTABLE_PHASES: frozenset[str] = frozenset(
     {
         "create_story",
@@ -237,6 +242,30 @@ class ProviderConfig(BaseModel):
             "the master synthesizes, unchanged."
         ),
     )
+    validators: list[MultiProviderConfig] | None = Field(
+        default=None,
+        description=(
+            "Dedicated lanes for validate_story — the story check. The story is "
+            "written by the master and the code by the builder, so the two checks "
+            "can need different models to stay independent of what they judge: a "
+            "reviewer that must differ from the builder may be the master's own "
+            "model, which then checks the master's story. Absent, the story check "
+            "uses `providers.multi`, unchanged. An empty list means no separate "
+            "validator, so the master validates its own story."
+        ),
+    )
+    dev: MultiProviderConfig | None = Field(
+        default=None,
+        description=(
+            "Dedicated provider for dev_story — the seat that builds the story. A "
+            "named role like `synthesis`, not phase routing, and it reaches no other "
+            "phase: the acceptance audit, the review fixers, the gate fixer and every "
+            "judging seat stay on the master, so a builder cheaper than the master is "
+            "still judged at the master's capability. It applies to every dev_story "
+            "attempt; a retry does not move back to the master. Absent, the master "
+            "builds, unchanged."
+        ),
+    )
     cli_paths: CliPathsConfig = Field(default_factory=CliPathsConfig)
     codex_write_network: bool = Field(
         default=False,
@@ -265,6 +294,10 @@ class ProviderConfig(BaseModel):
             "today's behaviour unless the operator opts out."
         ),
     )
+
+    def story_validators(self) -> list[MultiProviderConfig]:
+        """The lanes validate_story runs: ``validators`` when set, else ``multi``."""
+        return self.multi if self.validators is None else self.validators
 
 
 class TimeoutsConfig(BaseModel):
@@ -580,9 +613,64 @@ class SpeedConfig(BaseModel):
             "unchanged), findings-only output, diff-scoped reading"
         ),
     )
+    prompt_cache_ttl: Literal["5m", "1h"] | None = Field(
+        default=None,
+        description=(
+            "Prompt-cache lifetime for this tool's Claude sessions, passed to the "
+            "CLI as CLAUDE_CODE_PROMPT_CACHE_TTL. A subscription session writes its "
+            "cache with a one-hour lifetime at 2x the input price; '5m' writes at "
+            "1.25x. Measured 2026-12-15: a review cost 26% less and a build 13% "
+            "less at '5m' by price alone, and no build's cache expired mid-session. "
+            "A cache entry unused for five minutes is written again, so leave this "
+            "unset for sessions that idle longer than that. Absent, the CLI's own "
+            "default applies. A value already in the environment wins."
+        ),
+    )
+    lean_review_effort_notch: bool = Field(
+        default=True,
+        description=(
+            "The effort half of SP-3. On, a code-review lane runs one notch below "
+            "the effort its `providers.multi` entry names (xhigh runs at high). "
+            "Off, the lane runs at the effort the config names, and lean_review "
+            "keeps its findings-only output and diff-scoped reading. No effect "
+            "when lean_review is off, which never lowers effort."
+        ),
+    )
     remove_stagger: bool = Field(
         default=True,
         description="SP-4: drop the reviewer fan-out stagger (only ever warmed a cached system prompt)",
+    )
+    skip_synthesis_when_clean: bool = Field(
+        default=False,
+        description=(
+            "Skip the code_review_synthesis session when no reviewer rated a "
+            "finding at or above review.blocking_severity in an actionable "
+            "bucket, the round's verdict is not a rework verdict and no audit "
+            "lane failed. The reviewers' findings are then recorded as the "
+            "round's findings without a central re-judgment, nothing is fixed, "
+            "and the findings are appended to deferred-findings-epic-<N>.md in "
+            "the project's .bmad-assist-lite directory for the whole-epic "
+            "review. Measured on 74 rounds: 42 qualified and the synthesis "
+            "raised none of them to blocking. Off by default, because it "
+            "removes the synthesis's fix of low findings and its second look "
+            "at severity on those rounds. Needs structured_review."
+        ),
+    )
+    shared_context_cache: bool = Field(
+        default=True,
+        description=(
+            "Send the story-independent context files (the architecture "
+            "documents an epic's Context Requirements table loads) as a cached "
+            "system prompt instead of inside each prompt. The block is "
+            "byte-identical for every story of an epic, so it is written to the "
+            "prompt cache once and read cheaply by every later spec check, "
+            "review and story authoring call on the same model. Applies only to "
+            "providers that act on a system prompt; others get the prompt "
+            "unchanged. On by default (measured on three replayed reviews: the "
+            "first load's cache write halves, the call costs 24 to 33 percent "
+            "less, findings unchanged). Set false to leave every prompt "
+            "byte-identical to before."
+        ),
     )
     lean_dev: LeanDev = Field(
         default=LeanDev.OFF,
@@ -769,6 +857,18 @@ class ReviewConfig(BaseModel):
             "are still recorded; they are culled from the loop, not the record."
         ),
     )
+    ignore_runner_owned_records: bool = Field(
+        default=True,
+        description=(
+            "Keep the runner's own records out of code review. The story's row "
+            "in sprint-status.yaml and its verdict file are written by the "
+            "runner when the story closes, so during review they always lag "
+            "the story file. Reviewers are told not to report them, and a "
+            "finding anchored to either file is dropped before the merge. "
+            "Measured on 70 reviews: 52 of 337 findings were this one "
+            "disagreement. Set false to keep them."
+        ),
+    )
     followup_medium_weight: int = Field(
         default=3, ge=0, description="Weight of a medium finding in the follow-up score"
     )
@@ -951,22 +1051,46 @@ def self_review_warning(config: Config, phase: str | None = None) -> str | None:
             emitted at the point the affected phase runs.
 
     """
+    # With a seat of its own for the build or the story check, the two checks
+    # no longer share one answer: ask each phase its own question.
+    if phase is None and (
+        config.providers.dev is not None or config.providers.validators is not None
+    ):
+        return self_review_warning(config, "validate_story") or self_review_warning(
+            config, "code_review"
+        )
+
     master = config.providers.master
     where = f"Phase `{phase}`: " if phase else ""
+    own_validators = phase == "validate_story" and config.providers.validators is not None
+    lanes = config.providers.story_validators() if own_validators else config.providers.multi
+    seat = "providers.validators" if own_validators else "providers.multi"
 
-    if not config.providers.multi:
+    # The code under review was written by the dev seat when one is configured.
+    # The story a validator reads was still written by the master.
+    builder = config.providers.dev if phase == "code_review" else None
+    if builder is not None and config.providers.multi:
+        if all(
+            mc.provider == builder.provider and mc.model == builder.model
+            for mc in config.providers.multi
+        ):
+            return (
+                f"{where}every `providers.multi` reviewer is identical to the builder in "
+                f"`providers.dev` ({builder.provider}/{builder.model}), so the model that wrote "
+                f"the work is also its only judge. This violates the no-self-verification "
+                f"principle.\n{_SELF_REVIEW_REMEDY}"
+            )
+        return None
+
+    if not lanes:
         return (
-            f"{where}`providers.multi` is empty, so review and validation fall back to the "
+            f"{where}`{seat}` is empty, so review and validation fall back to the "
             f"master provider ({master.provider}/{master.model}) — the model that wrote the "
             f"work also judges it. This violates the no-self-verification principle and makes "
             f"the resulting review unreliable.\n{_SELF_REVIEW_REMEDY}"
         )
 
-    duplicates = [
-        mc
-        for mc in config.providers.multi
-        if mc.provider == master.provider and mc.model == master.model
-    ]
+    duplicates = [mc for mc in lanes if mc.provider == master.provider and mc.model == master.model]
     # A duplicate is only a self-verification problem when NO independent reviewer exists.
     # If at least one reviewer differs from the master, the independent check is present and
     # the duplicate is deliberate model parity (BMAD-METHOD v6.11 asks review subagents to run
@@ -974,13 +1098,11 @@ def self_review_warning(config: Config, phase: str | None = None) -> str | None:
     # on a good config trains operators to ignore the one that matters. This matches the
     # docstring's stated contract, which the previous implementation did not honour.
     independents = [
-        mc
-        for mc in config.providers.multi
-        if not (mc.provider == master.provider and mc.model == master.model)
+        mc for mc in lanes if not (mc.provider == master.provider and mc.model == master.model)
     ]
     if duplicates and not independents:
         return (
-            f"{where}`providers.multi` contains a reviewer identical to the master "
+            f"{where}`{seat}` contains a reviewer identical to the master "
             f"({master.provider}/{master.model}), so the model that wrote the work is also "
             f"one of its judges. This violates the no-self-verification principle.\n"
             f"{_SELF_REVIEW_REMEDY}"

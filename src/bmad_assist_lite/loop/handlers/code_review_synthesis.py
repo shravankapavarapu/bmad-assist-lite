@@ -6,7 +6,10 @@ Evidence Score context injected into the prompt.
 
 import json
 import logging
+import os
 import re
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from bmad_assist_lite.core.git import git_diff
@@ -14,11 +17,13 @@ from bmad_assist_lite.core.state import Phase, State
 from bmad_assist_lite.loop.autonomy import AutonomyLevel
 from bmad_assist_lite.loop.handlers.base import BaseHandler
 from bmad_assist_lite.loop.review_loop import (
+    REWORK_VERDICTS,
     ReviewDecision,
     ReviewOutcome,
     decide_review_loop,
 )
 from bmad_assist_lite.loop.review_merge import (
+    drop_runner_owned,
     high_severity_preserved,
     merge_findings,
     parse_reviewer_findings,
@@ -638,6 +643,188 @@ class CodeReviewSynthesisHandler(BaseHandler):
                 exc,
             )
 
+    def _deferred_findings_path(self, state: State) -> Path:
+        """The epic's one file of findings no synthesis looked at.
+
+        A parallel worker's own ``.bmad-assist-lite`` directory is deleted with
+        its worktree, so the file lives beside the run logs in the parent
+        project, where every worker and the whole-epic review can reach it.
+        """
+        logs_dir = os.environ.get("BMAD_PARALLEL_LOGS_DIR")
+        base = (
+            Path(logs_dir).parent
+            if logs_dir
+            else self.project_path / ".bmad-assist-lite"
+        )
+        return base / f"deferred-findings-epic-{state.current_epic}.md"
+
+    def _record_deferred_findings(
+        self, state: State, findings: list[Any]
+    ) -> Path | None:
+        """Append a skipped round's findings to the epic's deferred-findings file.
+
+        One ``O_APPEND`` write per story, so parallel workers never interleave.
+        Returns the file, or None when there was nothing to write or the write
+        failed; a failed write is logged and never fails the phase.
+        """
+        if not findings:
+            return None
+        story_id = state.current_story or "unknown"
+        lines = [
+            f"## Story {story_id}",
+            "",
+            f"Reviewed {datetime.now().strftime('%Y-%m-%d %H:%M')}, review round "
+            f"{state.review_iteration + 1}. No reviewer rated a finding "
+            f"{self.config.review.blocking_severity.label} or higher, so the "
+            "synthesis session was skipped and nothing below was fixed.",
+            "",
+        ]
+        for f in findings:
+            where = f"`{f.file}`"
+            if f.line is not None:
+                where += f" line {f.line}"
+            if f.anchor:
+                where += f", at `{f.anchor}`"
+            entry = f"- **{f.severity.label}, {f.bucket.value}** {where}: {f.title}"
+            if f.detail:
+                entry += f" {f.detail}"
+            if f.source:
+                entry += f" ({f.source})"
+            lines.append(entry)
+        block = "\n".join(lines) + "\n\n"
+        path = self._deferred_findings_path(state)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, block.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            logger.warning("Could not write deferred findings to %s: %s", path, exc)
+            return None
+        return path
+
+    def _mark_story_done_without_synthesis(self, state: State) -> None:
+        """Set the story file's Status line to done when its verdict record promotes.
+
+        The synthesis session sets the story's status as its last step. With
+        that session skipped nothing else does, and the story file is one of
+        the three witnesses, so every clean story would park in ``review``.
+        The line is set only when the record just written raises no dissent,
+        the same check the promotion gate makes. Never raises: a story left
+        at its old status parks, which is recoverable.
+        """
+        story_id = state.current_story
+        if not story_id:
+            return
+        try:
+            from bmad_assist_lite.core.verdict import (
+                _STATUS_LINE_RE,
+                _STATUS_SCAN_LINES,
+                _record_dissent,
+                _resolve_story_file,
+                load_review_verdict,
+            )
+
+            record = load_review_verdict(self.project_path, story_id)
+            if record is None or _record_dissent(record, story_id) is not None:
+                return
+            story_file = _resolve_story_file(self.project_path, story_id)
+            if story_file is None:
+                return
+            lines = story_file.read_text(encoding="utf-8").split("\n")
+            for i, line in enumerate(lines[:_STATUS_SCAN_LINES]):
+                if _STATUS_LINE_RE.match(line.strip()):
+                    if line.strip() != "Status: done":
+                        lines[i] = "Status: done"
+                        story_file.write_text("\n".join(lines), encoding="utf-8")
+                        write_progress(
+                            f"  Story {story_id}: status set to done (no synthesis "
+                            "session ran to set it)"
+                        )
+                    return
+        except Exception as exc:
+            logger.warning(
+                "Could not set story %s's status to done after a skipped "
+                "synthesis; it will park in review: %s",
+                story_id,
+                exc,
+            )
+
+    def _close_without_synthesis(
+        self,
+        state: State,
+        reviews: list[dict[str, Any]],
+        merged: list[Any],
+    ) -> PhaseResult | None:
+        """Close a round on the reviewers' own findings, with no synthesis session.
+
+        Gated on ``speed.skip_synthesis_when_clean``. Returns None, so the
+        synthesis runs as usual, unless all of these hold:
+
+        * no merged finding is at or above the blocking severity in an
+          actionable bucket;
+        * the round's aggregate verdict is not a rework verdict, which drives
+          a fix round whatever the findings say;
+        * no audit lane ran and failed on this round.
+
+        The merged findings then stand as the round's findings. They go through
+        the same decision and verdict record as a synthesis's remaining
+        findings, including the audit a clean full round owes before it
+        promotes, and are appended to the epic's deferred-findings file.
+        """
+        if not self.config.speed.skip_synthesis_when_clean:
+            return None
+        story_id = state.current_story or "unknown"
+        verdict, _score, meta = self._round_evidence(story_id)
+        if verdict and verdict.strip().upper().replace(" ", "_") in REWORK_VERDICTS:
+            return None
+        if meta.get("audit_ran") and meta.get("audit_passed") is False:
+            return None
+        findings = FindingSet(findings=tuple(merged))
+        if findings.blocking(self.config.review.blocking_severity):
+            return None
+
+        deferred = self._record_deferred_findings(state, merged)
+        threshold = self.config.review.blocking_severity.label
+        if merged:
+            where = f"written to {deferred}" if deferred else "NOT written (see the log)"
+            write_progress(
+                f"  Synthesis skipped: no reviewer rated a finding {threshold} or "
+                f"higher; {len(merged)} finding(s) left unfixed, {where}"
+            )
+        else:
+            write_progress("  Synthesis skipped: every reviewer lane was clean")
+        logger.info(
+            "code_review_synthesis skipped for story %s: %d finding(s) below %s",
+            story_id,
+            len(merged),
+            threshold,
+        )
+
+        decision = self._decide_and_record(state, findings)
+        if decision.proceeds and not getattr(self, "_loop_back_to_review", False):
+            self._mark_story_done_without_synthesis(state)
+        return PhaseResult(
+            success=True,
+            next_phase=self._next_phase(decision),
+            outputs={
+                "response": "",
+                "model": None,
+                "duration_ms": 0,
+                "reviews_synthesized": len(reviews),
+                "merged_findings": len(merged),
+                "structured_review": True,
+                "synthesis_skipped": True,
+                "deferred_findings_file": str(deferred) if deferred else None,
+                "code_changes": "(none)",
+                "review_outcome": decision.outcome.value,
+                "review_finding_hash": decision.finding_hash,
+                "review_blocking_findings": decision.blocking_count,
+            },
+        )
+
     def _structured_synthesis(
         self,
         state: State,
@@ -679,6 +866,14 @@ class CodeReviewSynthesisHandler(BaseHandler):
             )
             return None
 
+        if self.config.review.ignore_runner_owned_records:
+            raw_findings, dropped = drop_runner_owned(raw_findings)
+            if dropped:
+                write_progress(
+                    f"  Dropped {dropped} finding(s) on records the runner writes "
+                    "(sprint-status row, verdict file)"
+                )
+
         merged = merge_findings(raw_findings)
         # SP-1 quality guard, code-checkable: the deterministic merge must drop no
         # round-1 finding of severity >= high. True by construction; enforced so a
@@ -692,6 +887,10 @@ class CodeReviewSynthesisHandler(BaseHandler):
                 "finding) — using legacy synthesis"
             )
             return None
+
+        closed = self._close_without_synthesis(state, reviews, merged)
+        if closed is not None:
+            return closed
 
         candidates, _id_map = render_adjudication_candidates(merged)
         if merged:

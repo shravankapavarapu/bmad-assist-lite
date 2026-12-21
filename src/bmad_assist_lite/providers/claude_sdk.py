@@ -36,6 +36,7 @@ from bmad_assist_lite.providers.base import (
     ExitStatus,
     ProviderResult,
     is_hermetic,
+    prompt_cache_env,
     resolve_cli_path,
     validate_settings_file,
 )
@@ -642,6 +643,8 @@ class ClaudeSDKProvider(BaseProvider):
     and supports_model().
     """
 
+    supports_system_prompt = True
+
     def __init__(self) -> None:
         """Initialize provider with PID tracking for orphan cleanup."""
         super().__init__()
@@ -748,6 +751,7 @@ class ClaudeSDKProvider(BaseProvider):
             resume=resume,
             max_buffer_size=_STREAM_BUFFER_BYTES,
             hooks=_image_read_hooks(),
+            env=prompt_cache_env(),
         )
         if hermetic:
             logger.debug("Hermetic run: strict_mcp_config=True, project MCP servers not loaded.")

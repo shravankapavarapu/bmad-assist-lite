@@ -22,6 +22,8 @@ SOFT_LIMIT_RATIO: float = 0.75
 
 __all__ = [
     "generate_output",
+    "hoist_shared_context",
+    "SHARED_CONTEXT_KEYS",
     "GeneratedOutput",
     "validate_token_budget",
     "DEFAULT_SOFT_LIMIT_TOKENS",
@@ -260,6 +262,56 @@ def generate_output(
     token_estimate = len(xml_str) // CHARS_PER_TOKEN_ESTIMATE
 
     return GeneratedOutput(xml=xml_str, token_estimate=token_estimate, size_bytes=size_bytes)
+
+
+#: Context keys whose content is the same for every story of an epic, so one
+#: cached copy can serve every call that embeds it.
+SHARED_CONTEXT_KEYS: tuple[str, ...] = ("architecture_file",)
+
+_SHARED_POINTER = (
+    "This document is in the system prompt, inside "
+    '<shared-context name="{key}">. Read it there.'
+)
+
+
+def hoist_shared_context(prompt: str) -> tuple[str, str | None]:
+    """Move the story-independent files out of a compiled prompt.
+
+    A compiled prompt embeds each context file as
+    ``<file id=".." path="<project>/<key>"><![CDATA[..]]></file>``. The files in
+    ``SHARED_CONTEXT_KEYS`` are identical for every story of an epic, yet a
+    fresh session pays a full cache write for them each time, because the path
+    names the story's worktree and the block sits in the user message. This
+    returns the prompt with each such file replaced by a one-line pointer, and
+    the removed content as one block that names no path, for the caller to send
+    as the system prompt: byte-identical across stories, so it is written to
+    the provider's prompt cache once and read cheaply by every later call.
+
+    The CDATA wrapper is carried over untouched, so nothing is re-encoded.
+    A key that is absent, empty, or present more than once is left in place.
+    Returns ``(prompt, None)`` unchanged when nothing was moved.
+    """
+    blocks: list[str] = []
+    for key in SHARED_CONTEXT_KEYS:
+        start_re = _re.compile(
+            r'<file id="[0-9a-f]{8}" path="[^"]*/' + _re.escape(key) + r'"><!\[CDATA\['
+        )
+        starts = list(start_re.finditer(prompt))
+        if len(starts) != 1:
+            continue
+        body_start = starts[0].end() - len("<![CDATA[")
+        # _wrap_cdata splits every "]]>" inside the content, so the first
+        # "]]></file>" after the start tag is the end of this element.
+        end = prompt.find("]]></file>", body_start)
+        if end == -1:
+            continue
+        cdata = prompt[body_start : end + len("]]>")]
+        blocks.append(f'<shared-context name="{key}">{cdata}</shared-context>')
+        pointer = _wrap_cdata(_SHARED_POINTER.format(key=key))
+        prompt = prompt[:body_start] + pointer + prompt[end + len("]]>") :]
+    if not blocks:
+        return prompt, None
+    return prompt, "\n".join(blocks)
 
 
 def validate_token_budget(

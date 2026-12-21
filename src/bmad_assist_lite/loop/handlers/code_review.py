@@ -25,7 +25,10 @@ from bmad_assist_lite.loop.handlers.audit_lane import (
     cap_inline_diff,
 )
 from bmad_assist_lite.loop.handlers.base import BaseHandler
-from bmad_assist_lite.loop.review_merge import reviewer_findings_addendum
+from bmad_assist_lite.loop.review_merge import (
+    reviewer_findings_addendum,
+    runner_owned_records_addendum,
+)
 from bmad_assist_lite.loop.story_paths import resolve_story_path
 from bmad_assist_lite.loop.types import PhaseResult
 from bmad_assist_lite.providers import get_provider
@@ -232,6 +235,8 @@ class CodeReviewHandler(BaseHandler):
                 prompt = f"{prompt}\n\n{self._lean_review_addendum()}"
         if self.config.speed.structured_review:
             prompt = f"{prompt}\n\n{reviewer_findings_addendum()}"
+        if self.config.review.ignore_runner_owned_records:
+            prompt = f"{prompt}\n\n{runner_owned_records_addendum()}"
         return prompt
 
     def _audit_prompt(self, state: State) -> str:
@@ -274,7 +279,7 @@ class CodeReviewHandler(BaseHandler):
         for idx, mc in enumerate(self.config.providers.multi):
             lane_effort = (
                 notch_down_effort(mc.effort)
-                if self.config.speed.lean_review
+                if self.config.speed.lean_review and self.config.speed.lean_review_effort_notch
                 else mc.effort
             )
             lanes.append(
@@ -448,6 +453,9 @@ class CodeReviewHandler(BaseHandler):
                 def _make_invoker(
                     p: Any, lane_prompt: str, m: str, t: int, e: str | None
                 ) -> Any:
+                    lane_prompt, lane_system = self.with_shared_context(
+                        lane_prompt, system_prompt, p
+                    )
                     return lambda: p.invoke(
                         lane_prompt,
                         model=m,
@@ -455,7 +463,7 @@ class CodeReviewHandler(BaseHandler):
                         cwd=self.project_path,
                         allowed_tools=read_only_tools,
                         effort=e,
-                        system_prompt=system_prompt,
+                        system_prompt=lane_system,
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(

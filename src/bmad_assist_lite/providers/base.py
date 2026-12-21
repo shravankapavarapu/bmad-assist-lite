@@ -151,6 +151,28 @@ def is_hermetic() -> bool:
         return False
 
 
+PROMPT_CACHE_TTL_ENV = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+
+
+def prompt_cache_env() -> dict[str, str]:
+    """Environment to add to a Claude session for ``speed.prompt_cache_ttl``.
+
+    Empty when the setting is absent, when the operator already set the
+    variable in the environment (theirs wins), or when no config is loaded.
+    Defensive in the same way as :func:`is_hermetic`. Never raises.
+    """
+    if os.environ.get(PROMPT_CACHE_TTL_ENV):
+        return {}
+    try:
+        from bmad_assist_lite.core.config import get_config
+
+        ttl = get_config().speed.prompt_cache_ttl
+    except Exception:
+        logger.debug("No config available for speed.prompt_cache_ttl; leaving the CLI default.")
+        return {}
+    return {PROMPT_CACHE_TTL_ENV: ttl} if ttl else {}
+
+
 def resolve_cli_path(cli_name: str) -> str:
     """Resolve the full path to a CLI binary.
 
@@ -508,6 +530,11 @@ class BaseProvider(ABC):
     def default_model(self) -> str | None:
         """Return the default model identifier, or None."""
         return None
+
+    #: True when ``invoke(system_prompt=...)`` reaches the model. A provider
+    #: that only accepts the keyword must leave this False, or a caller that
+    #: moves shared context into the system prompt would drop it.
+    supports_system_prompt: bool = False
 
     def invoke(
         self,
